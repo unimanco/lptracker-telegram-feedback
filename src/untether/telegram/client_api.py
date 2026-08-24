@@ -16,7 +16,7 @@ _BOT_TOKEN_RE = re.compile(r"/bot[^/]+/")
 
 def _safe_url(url: object) -> str:
     """Sanitise a Telegram Bot API URL for logging (strip bot token)."""
-    return _BOT_TOKEN_RE.sub("/bot***/", str(url))
+    return _BOT_TOKEN_RE.sub("/bot[REDACTED]/", str(url))
 
 
 T = TypeVar("T")
@@ -257,7 +257,6 @@ class HttpBotClient:
                 "telegram.network_error",
                 method=method,
                 url=_safe_url(exc_url) if exc_url is not None else None,
-                error=str(exc),
                 error_type=exc.__class__.__name__,
             )
             self._record_api_error(
@@ -290,32 +289,25 @@ class HttpBotClient:
                     retry_after=retry_after,
                 )
                 raise TelegramRetryAfter(retry_after) from exc
-            body = resp.text
             logger.error(
                 "telegram.http_error",
                 method=method,
                 status=resp.status_code,
                 url=_safe_url(resp.request.url),
-                error=str(exc),
-                body=body,
+                error_type=exc.__class__.__name__,
             )
-            self._record_api_error(
-                method, request_payload, f"http {resp.status_code}: {body[:200]}"
-            )
+            self._record_api_error(method, request_payload, f"http {resp.status_code}")
             return None
 
         try:
             response_payload = resp.json()
         except Exception as exc:  # noqa: BLE001
-            body = resp.text
             logger.error(
                 "telegram.bad_response",
                 method=method,
                 status=resp.status_code,
                 url=_safe_url(resp.request.url),
-                error=str(exc),
                 error_type=exc.__class__.__name__,
-                body=body,
             )
             return None
 
@@ -415,7 +407,6 @@ class HttpBotClient:
             logger.error(
                 "telegram.file_network_error",
                 url=_safe_url(request_url) if request_url is not None else None,
-                error=str(exc),
                 error_type=exc.__class__.__name__,
             )
             return None
@@ -449,8 +440,7 @@ class HttpBotClient:
                 "telegram.file_http_error",
                 status=resp.status_code,
                 url=_safe_url(resp.request.url),
-                error=str(exc),
-                body=resp.text,
+                error_type=exc.__class__.__name__,
             )
             return None
         return resp.content

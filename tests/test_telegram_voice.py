@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import stat
+from pathlib import Path
+
 import httpx
 import pytest
 from openai import APIConnectionError, APITimeoutError, OpenAIError
@@ -18,6 +21,7 @@ from untether.telegram.types import TelegramIncomingMessage, TelegramVoice
 from untether.telegram.voice import (
     VOICE_TRANSCRIPTION_CONNECTION_HINT,
     VOICE_TRANSCRIPTION_DISABLED_HINT,
+    download_voice_to_temp,
     transcribe_voice,
 )
 
@@ -200,6 +204,59 @@ class _Transcriber:
             raise self._error
         assert self._result is not None
         return self._result
+
+
+@pytest.mark.anyio
+async def test_download_voice_to_temp_is_private_ogg(tmp_path: Path) -> None:
+    replies: list[str] = []
+
+    async def reply(**kwargs) -> None:
+        replies.append(kwargs["text"])
+
+    payload = b"telegram-ogg"
+    path = await download_voice_to_temp(
+        bot=_Bot(file_info=File(file_path="voice/file_1.oga"), audio=payload),
+        msg=_voice_message(file_size=len(payload)),
+        max_bytes=1024,
+        reply=reply,
+        temp_dir=tmp_path,
+    )
+
+    assert path is not None
+    try:
+        assert path.suffix == ".ogg"
+        assert path.read_bytes() == payload
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert replies == []
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@pytest.mark.anyio
+async def test_download_voice_to_temp_rejects_oversize_before_fetch(
+    tmp_path: Path,
+) -> None:
+    replies: list[str] = []
+
+    async def reply(**kwargs) -> None:
+        replies.append(kwargs["text"])
+
+    class _NoFetchBot(_Bot):
+        async def get_file(self, file_id: str) -> File | None:  # type: ignore[override]
+            _ = file_id
+            raise AssertionError("get_file should not be called")
+
+    path = await download_voice_to_temp(
+        bot=_NoFetchBot(file_info=None, audio=None),
+        msg=_voice_message(file_size=2048),
+        max_bytes=1024,
+        reply=reply,
+        temp_dir=tmp_path,
+    )
+
+    assert path is None
+    assert replies == ["voice message is too large to process."]
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.anyio

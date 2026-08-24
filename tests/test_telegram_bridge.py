@@ -1,3 +1,4 @@
+import stat
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -16,9 +17,17 @@ from tests.telegram_fakes import (
     make_cfg,
 )
 from untether import commands, plugins
+from untether.codex_audio_bridge import CodexAudioReceipt
 from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
 from untether.directives import parse_directives
+from untether.lptracker_feedback import (
+    FeedbackRecord,
+    FeedbackStatus,
+    LPTrackerFeedbackPipeline,
+    MirrorReceipt,
+    SQLiteFeedbackInbox,
+)
 from untether.markdown import MarkdownPresenter
 from untether.model import ResumeToken
 from untether.progress import ProgressTracker
@@ -2245,6 +2254,175 @@ async def test_run_main_loop_prompt_upload_uses_caption_directives(
 
 
 @pytest.mark.anyio
+async def test_run_main_loop_codex_audio_dispatches_exactly_once_and_cleans_temp(
+    tmp_path: Path,
+) -> None:
+    runner = ScriptRunner([Return(answer="must-not-run")], engine=CODEX_ENGINE)
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=_empty_projects(),
+    )
+    transport = FakeTransport()
+    exec_cfg = ExecBridgeConfig(
+        transport=transport,
+        presenter=MarkdownPresenter(),
+        final_notify=True,
+    )
+
+    payload = b"telegram-voice-ogg"
+
+    class _VoiceBot(FakeBot):
+        async def get_file(self, file_id: str) -> File | None:
+            assert file_id == "voice-1"
+            return File(file_path="voice/file_1.oga")
+
+        async def download_file(self, file_path: str) -> bytes | None:
+            assert file_path == "voice/file_1.oga"
+            return payload
+
+    class _AudioBridge:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Path]] = []
+            self.path_existed_during_dispatch = False
+            self.path_mode_during_dispatch: int | None = None
+            self.ack_seen_before_dispatch = False
+
+        async def dispatch(self, *, thread_id: str, audio_path: Path):
+            path = Path(audio_path)
+            self.ack_seen_before_dispatch = any(
+                "Передаю в закреплённую задачу Codex" in call["message"].text
+                for call in transport.send_calls
+            )
+            self.calls.append((thread_id, path))
+            self.path_existed_during_dispatch = path.exists()
+            self.path_mode_during_dispatch = stat.S_IMODE(path.stat().st_mode)
+            return CodexAudioReceipt(
+                thread_id=thread_id,
+                turn_id="turn-1",
+                status="completed",
+                final_text="feedback handled",
+            )
+
+    inbox = SQLiteFeedbackInbox(tmp_path / "feedback.sqlite3")
+    pipeline = LPTrackerFeedbackPipeline(inbox)
+    audio_bridge = _AudioBridge()
+    cfg = TelegramBridgeConfig(
+        bot=_VoiceBot(),
+        runtime=runtime,
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=exec_cfg,
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        voice_input_mode="codex_audio",
+        allowed_user_ids=(123,),
+        codex_audio_thread_id="thread-exact",
+        codex_audio_bridge=cast(Any, audio_bridge),
+        feedback_pipeline=pipeline,
+        feedback_subject="Лиза / тестовый звонок",
+    )
+
+    def message(
+        update_id: int,
+        *,
+        chat_id: int = 123,
+        chat_type: str = "private",
+    ) -> TelegramIncomingMessage:
+        return TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=chat_id,
+            message_id=7,
+            text="",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type=chat_type,
+            voice=TelegramVoice(
+                file_id="voice-1",
+                mime_type="audio/ogg",
+                file_size=len(payload),
+                duration=2,
+                raw={"file_id": "voice-1"},
+            ),
+            update_id=update_id,
+        )
+
+    async def first_poller(_cfg: TelegramBridgeConfig):
+        # Even the allowlisted owner cannot invoke this dedicated bridge from
+        # a group: the bot is private-owner-chat-only.
+        yield message(100, chat_id=-100123, chat_type="supergroup")
+        yield message(101)
+
+    async def duplicate_poller(_cfg: TelegramBridgeConfig):
+        yield message(101)
+
+    try:
+        await run_main_loop(cfg, first_poller)
+        await run_main_loop(cfg, duplicate_poller)
+    finally:
+        inbox.close()
+
+    assert runner.calls == []
+    assert len(audio_bridge.calls) == 1
+    assert audio_bridge.calls[0][0] == "thread-exact"
+    assert audio_bridge.path_existed_during_dispatch is True
+    assert audio_bridge.path_mode_during_dispatch == 0o600
+    assert audio_bridge.ack_seen_before_dispatch is True
+    assert not audio_bridge.calls[0][1].exists()
+    replies = [call["message"].text for call in transport.send_calls]
+    assert any("Передаю в закреплённую задачу Codex" in text for text in replies)
+    assert any("feedback handled" in text for text in replies)
+    assert any("no duplicate Codex turn" in text for text in replies)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("startup_backlog", "expected_drains"),
+    [("discard", 1), ("process", 0)],
+)
+async def test_poll_updates_codex_audio_backlog_requires_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    startup_backlog: str,
+    expected_drains: int,
+) -> None:
+    runner = ScriptRunner([Return(answer="unused")], engine=CODEX_ENGINE)
+    runtime = TransportRuntime(router=_make_router(runner), projects=_empty_projects())
+    transport = FakeTransport()
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=runtime,
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport,
+            presenter=MarkdownPresenter(),
+            final_notify=True,
+        ),
+        voice_input_mode="codex_audio",
+        codex_audio_startup_backlog=cast(Any, startup_backlog),
+    )
+    drain_calls = 0
+
+    async def fake_drain(_cfg, offset):
+        nonlocal drain_calls
+        drain_calls += 1
+        return offset
+
+    async def fake_poll_incoming(*args, **kwargs):
+        _ = args, kwargs
+        if False:
+            yield None
+
+    monkeypatch.setattr(telegram_loop, "_drain_backlog", fake_drain)
+    monkeypatch.setattr(telegram_loop, "poll_incoming", fake_poll_incoming)
+
+    updates = [item async for item in telegram_loop.poll_updates(cfg)]
+
+    assert updates == []
+    assert drain_calls == expected_drains
+
+
+@pytest.mark.anyio
 async def test_run_main_loop_voice_transcript_preserves_directive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2318,6 +2496,187 @@ async def test_run_main_loop_voice_transcript_preserves_directive(
     assert not claude_runner.calls
     assert len(codex_runner.calls) == 1
     assert "(voice transcribed) do thing" in codex_runner.calls[0][0]
+
+
+@pytest.mark.anyio
+async def test_run_main_loop_voice_records_feedback_before_runner_and_fences_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dispatch_order: list[str] = []
+    inbox = SQLiteFeedbackInbox(tmp_path / "feedback.sqlite3")
+
+    class _OrderedPipeline(LPTrackerFeedbackPipeline):
+        def mark_agent_dispatched(self, feedback_id: str) -> FeedbackRecord:
+            record = super().mark_agent_dispatched(feedback_id)
+            dispatch_order.append("marked")
+            return record
+
+    class _OrderedRunner(ScriptRunner):
+        async def run(self, prompt: str, resume: ResumeToken | None):
+            dispatch_order.append("runner")
+            record = inbox.get_by_telegram(
+                telegram_chat_id=321,
+                telegram_message_id=654,
+            )
+            assert record is not None
+            assert record.agent_dispatched is True
+            async for event in super().run(prompt, resume):
+                yield event
+
+    runner = _OrderedRunner([Return(answer="handled")], engine="claude")
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=_empty_projects(),
+    )
+    transport = FakeTransport()
+    pipeline = _OrderedPipeline(inbox)
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=runtime,
+        chat_id=321,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport,
+            presenter=MarkdownPresenter(),
+            final_notify=True,
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        voice_transcription=True,
+        voice_show_transcription=False,
+        feedback_pipeline=pipeline,
+        feedback_subject="Лиза / контрольный звонок",
+    )
+
+    async def _fake_transcribe(**_kwargs: Any) -> str:
+        return "Замечание по тестовому звонку"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", _fake_transcribe)
+    monkeypatch.setattr(telegram_loop, "list_command_ids", lambda **_: [])
+
+    def message() -> TelegramIncomingMessage:
+        return TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=321,
+            message_id=654,
+            text="",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=987,
+            voice=TelegramVoice(
+                file_id="voice-feedback",
+                mime_type="audio/ogg",
+                file_size=100,
+                duration=4,
+                raw={"file_id": "voice-feedback"},
+            ),
+            update_id=777,
+        )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield message()
+
+    try:
+        await run_main_loop(cfg, poller)
+        await run_main_loop(cfg, poller)
+        record = inbox.get_by_telegram(
+            telegram_chat_id=321,
+            telegram_message_id=654,
+        )
+    finally:
+        inbox.close()
+
+    assert dispatch_order == ["marked", "runner"]
+    assert len(runner.calls) == 1
+    assert record is not None
+    assert record.telegram_update_id == 777
+    assert record.telegram_sender_id == 987
+    assert record.subject == "Лиза / контрольный звонок"
+    assert record.transcript == "Замечание по тестовому звонку"
+    assert record.agent_dispatched is True
+    replies = [call["message"].text for call in transport.send_calls]
+    assert any("no duplicate agent run" in text for text in replies)
+
+
+@pytest.mark.anyio
+async def test_run_main_loop_voice_stops_when_required_mirror_gate_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _FailingMirror:
+        async def mirror(self, record: FeedbackRecord) -> MirrorReceipt:
+            _ = record
+            raise RuntimeError("remote body must not escape")
+
+    runner = ScriptRunner([Return(answer="must-not-run")], engine="claude")
+    transport = FakeTransport()
+    inbox = SQLiteFeedbackInbox(tmp_path / "feedback.sqlite3")
+    pipeline = LPTrackerFeedbackPipeline(
+        inbox,
+        mirror=_FailingMirror(),
+        mirror_required=True,
+    )
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=_empty_projects(),
+        ),
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport,
+            presenter=MarkdownPresenter(),
+            final_notify=True,
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        voice_transcription=True,
+        voice_show_transcription=False,
+        feedback_pipeline=pipeline,
+    )
+
+    async def _fake_transcribe(**_kwargs: Any) -> str:
+        return "Нужно исправить приветствие"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", _fake_transcribe)
+    monkeypatch.setattr(telegram_loop, "list_command_ids", lambda **_: [])
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=8,
+            text="",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            voice=TelegramVoice(
+                file_id="voice-1",
+                mime_type="audio/ogg",
+                file_size=100,
+                duration=2,
+                raw={"file_id": "voice-1"},
+            ),
+            update_id=9,
+        )
+
+    try:
+        await run_main_loop(cfg, poller)
+        record = inbox.get_by_telegram(
+            telegram_chat_id=123,
+            telegram_message_id=8,
+        )
+    finally:
+        inbox.close()
+
+    assert runner.calls == []
+    assert record is not None
+    assert record.status is FeedbackStatus.FAILED
+    assert record.agent_dispatched is False
+    replies = [call["message"].text for call in transport.send_calls]
+    assert any("LPTracker mirror/dispatch gate is closed" in text for text in replies)
 
 
 @pytest.mark.anyio

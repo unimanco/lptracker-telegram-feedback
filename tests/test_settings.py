@@ -327,6 +327,240 @@ def test_voice_transcription_api_key_default_none(tmp_path: Path) -> None:
     assert settings.transports.telegram.voice_transcription_api_key is None
 
 
+def test_lptracker_feedback_transcribe_mode_requires_voice_transcription(
+    tmp_path: Path,
+) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allow_any_user": True,
+                "lptracker_feedback": {"enabled": True},
+            }
+        },
+    }
+
+    with pytest.raises(ConfigError, match=r"requires.*voice_transcription"):
+        validate_settings_data(data, config_path=tmp_path / "untether.toml")
+
+
+def test_codex_audio_mode_requires_durable_inbox_and_exact_thread(
+    tmp_path: Path,
+) -> None:
+    base = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allowed_user_ids": [123],
+                "voice_input_mode": "codex_audio",
+                "codex_audio_thread_id": "0198fb00-0000-7000-8000-000000000001",
+            }
+        },
+    }
+    with pytest.raises(ConfigError, match="durable intake"):
+        validate_settings_data(base, config_path=tmp_path / "untether.toml")
+
+    telegram = base["transports"]["telegram"]
+    assert isinstance(telegram, dict)
+    telegram["lptracker_feedback"] = {"enabled": True}
+    telegram.pop("codex_audio_thread_id")
+    with pytest.raises(ConfigError, match="codex_audio_thread_id"):
+        validate_settings_data(base, config_path=tmp_path / "untether.toml")
+
+
+def test_codex_audio_mode_does_not_require_transcription_provider(
+    tmp_path: Path,
+) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allowed_user_ids": [123],
+                "voice_input_mode": "codex_audio",
+                "codex_audio_thread_id": "0198fb00-0000-7000-8000-000000000001",
+                "codex_audio_startup_backlog": "process",
+                "lptracker_feedback": {"enabled": True},
+            }
+        },
+    }
+
+    settings = validate_settings_data(data, config_path=tmp_path / "untether.toml")
+    telegram = settings.transports.telegram
+    assert telegram.voice_input_mode == "codex_audio"
+    assert telegram.codex_audio_startup_backlog == "process"
+    assert telegram.voice_transcription is False
+    assert telegram.voice_transcription_api_key is None
+
+
+@pytest.mark.parametrize(
+    ("override", "error_match"),
+    [
+        ({"allow_any_user": True}, "forbids allow_any_user"),
+        ({"allowed_user_ids": [123, 456]}, "exactly one allowed_user_id"),
+        ({"chat_id": 456}, "private owner chat"),
+        ({"session_mode": "chat"}, "requires session_mode='stateless'"),
+        ({"topics": {"enabled": True}}, "forbids Telegram topics"),
+        ({"files": {"enabled": True}}, "forbids Telegram file transfer"),
+        (
+            {"lptracker_feedback": {"enabled": True, "inbox_path": ":memory:"}},
+            "absolute, durable",
+        ),
+        (
+            {
+                "lptracker_feedback": {
+                    "enabled": True,
+                    "inbox_path": "feedback.sqlite3",
+                }
+            },
+            "absolute, durable",
+        ),
+        ({"voice_transcription": True}, "forbids the external transcription"),
+        (
+            {"voice_transcription_api_key": "unused-secret"},
+            "forbids the external transcription",
+        ),
+    ],
+)
+def test_codex_audio_mode_enforces_private_owner_only_boundary(
+    tmp_path: Path,
+    override: dict[str, object],
+    error_match: str,
+) -> None:
+    telegram: dict[str, object] = {
+        "bot_token": "token",
+        "chat_id": 123,
+        "allowed_user_ids": [123],
+        "voice_input_mode": "codex_audio",
+        "codex_audio_thread_id": "0198fb00-0000-7000-8000-000000000001",
+        "lptracker_feedback": {"enabled": True},
+    }
+    telegram.update(override)
+    data = {"transport": "telegram", "transports": {"telegram": telegram}}
+
+    with pytest.raises(ConfigError, match=error_match):
+        validate_settings_data(data, config_path=tmp_path / "untether.toml")
+
+
+def test_codex_audio_rejects_task_title_or_last_alias(tmp_path: Path) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allowed_user_ids": [123],
+                "voice_input_mode": "codex_audio",
+                "codex_audio_thread_id": "last",
+                "lptracker_feedback": {"enabled": True},
+            }
+        },
+    }
+
+    with pytest.raises(ConfigError, match="exact Codex UUIDv7"):
+        validate_settings_data(data, config_path=tmp_path / "untether.toml")
+
+
+def test_codex_audio_rejects_direct_lptracker_mirror(tmp_path: Path) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allowed_user_ids": [123],
+                "voice_input_mode": "codex_audio",
+                "codex_audio_thread_id": "0198fb00-0000-7000-8000-000000000001",
+                "lptracker_feedback": {
+                    "enabled": True,
+                    "mirror_enabled": True,
+                    "lead_id": 456,
+                    "token": "secret",
+                },
+            }
+        },
+    }
+
+    with pytest.raises(ConfigError, match="bound Codex task owns LPTracker"):
+        validate_settings_data(data, config_path=tmp_path / "untether.toml")
+
+
+def test_lptracker_feedback_mirror_contract_masks_secrets(tmp_path: Path) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allow_any_user": True,
+                "voice_transcription": True,
+                "lptracker_feedback": {
+                    "enabled": True,
+                    "mirror_enabled": True,
+                    "lead_id": 456,
+                    "token": "crm-super-secret",
+                },
+            }
+        },
+    }
+
+    settings = validate_settings_data(data, config_path=tmp_path / "untether.toml")
+    feedback = settings.transports.telegram.lptracker_feedback
+
+    assert feedback.enabled is True
+    assert feedback.lead_id == 456
+    assert feedback.token is not None
+    assert feedback.token.get_secret_value() == "crm-super-secret"
+    assert "crm-super-secret" not in repr(feedback)
+
+
+def test_lptracker_feedback_mirror_requires_lead_and_auth(tmp_path: Path) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allow_any_user": True,
+                "voice_transcription": True,
+                "lptracker_feedback": {
+                    "enabled": True,
+                    "mirror_enabled": True,
+                },
+            }
+        },
+    }
+
+    with pytest.raises(ConfigError, match="positive lead_id"):
+        validate_settings_data(data, config_path=tmp_path / "untether.toml")
+
+
+def test_lptracker_feedback_rejects_non_official_api_endpoint(tmp_path: Path) -> None:
+    data = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allow_any_user": True,
+                "voice_transcription": True,
+                "lptracker_feedback": {
+                    "enabled": True,
+                    "base_url": "https://127.0.0.1/internal",
+                },
+            }
+        },
+    }
+
+    with pytest.raises(ConfigError, match=r"https://direct.lptracker.ru"):
+        validate_settings_data(data, config_path=tmp_path / "untether.toml")
+
+
 def test_voice_base_url_private_ip_rejected_at_load(tmp_path: Path) -> None:
     """#381: a voice_transcription_base_url pointing at a private/reserved IP
     literal fails fast at config-load (SSRF)."""

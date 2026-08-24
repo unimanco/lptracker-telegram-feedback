@@ -26,6 +26,8 @@ from .render import MAX_BODY_CHARS, prepare_telegram, prepare_telegram_multi
 from .types import TelegramCallbackQuery, TelegramIncomingMessage
 
 if TYPE_CHECKING:
+    from ..codex_audio_bridge import CodexAudioBridge
+    from ..lptracker_feedback import LPTrackerFeedbackPipeline
     from ..triggers.manager import TriggerManager
 
 logger = get_logger(__name__)
@@ -169,6 +171,7 @@ class TelegramBridgeConfig:
     exec_cfg: ExecBridgeConfig
     session_mode: Literal["stateless", "chat"] = "stateless"
     show_resume_line: bool = True
+    voice_input_mode: Literal["transcribe", "codex_audio"] = "transcribe"
     voice_transcription: bool = False
     voice_max_bytes: int = 10 * 1024 * 1024
     voice_transcription_model: str = "gpt-4o-mini-transcribe"
@@ -180,6 +183,11 @@ class TelegramBridgeConfig:
     voice_show_transcription: bool = True
     # #381: CIDR/IP allowlist strings for the voice base_url SSRF check.
     voice_transcription_url_allowlist: tuple[str, ...] = ()
+    codex_audio_thread_id: str | None = None
+    codex_audio_startup_backlog: Literal["discard", "process"] = "discard"
+    codex_audio_bridge: CodexAudioBridge | None = None
+    feedback_pipeline: LPTrackerFeedbackPipeline | None = None
+    feedback_subject: str = "Лиза / тестовый звонок"
     forward_coalesce_s: float = 1.0
     media_group_debounce_s: float = 1.0
     allowed_user_ids: tuple[int, ...] = ()

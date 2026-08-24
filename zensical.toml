@@ -41,6 +41,7 @@ nav = [
     { "Model & reasoning" = "how-to/model-reasoning.md" },
     { "Verbose progress" = "how-to/verbose-progress.md" },
     { "Voice notes" = "how-to/voice-notes.md" },
+    { "LPTracker → Codex audio" = "how-to/lptracker-codex-audio.md" },
     { "File transfer" = "how-to/file-transfer.md" },
     { "Schedule tasks" = "how-to/schedule-tasks.md" },
     { "Export sessions" = "how-to/export-sessions.md" },

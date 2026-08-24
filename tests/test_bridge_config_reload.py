@@ -199,6 +199,12 @@ class TestRestartRequiredFields:
                     "session_mode",
                     "topics",
                     "message_overflow",
+                    "voice_input_mode",
+                    "codex_audio_thread_id",
+                    "codex_audio_command",
+                    "codex_audio_timeout_seconds",
+                    "codex_audio_startup_backlog",
+                    "lptracker_feedback",
                 }
             )
             == TelegramTransportSettings.RESTART_REQUIRED_FIELDS

@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from untether import __version__
-from untether.config import ProjectConfig, ProjectsConfig
+from untether.config import ConfigError, ProjectConfig, ProjectsConfig
 from untether.router import AutoRouter, RunnerEntry
 from untether.runners.mock import Return, ScriptRunner
 from untether.settings import (
@@ -318,6 +319,191 @@ def test_telegram_backend_build_and_run_wires_config(
     assert cfg.bot.token == "token"
     assert kwargs["watch_config"] is True
     assert kwargs["transport_id"] == "telegram"
+
+
+def test_telegram_backend_builds_native_codex_audio_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "untether.toml"
+    config_path.write_text(
+        'transport = "telegram"\n\n'
+        "[transports.telegram]\n"
+        'bot_token = "token"\n'
+        "chat_id = 321\n"
+        "allowed_user_ids = [321]\n",
+        encoding="utf-8",
+    )
+    runner = ScriptRunner([Return(answer="unused")], engine="codex")
+    runtime = TransportRuntime(
+        router=AutoRouter(
+            entries=[RunnerEntry(engine="codex", runner=runner)],
+            default_engine="codex",
+        ),
+        projects=ProjectsConfig(projects={}, default_project=None),
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_run_main_loop(cfg, **kwargs) -> None:
+        captured["cfg"] = cfg
+        captured["kwargs"] = kwargs
+
+    class _FakeClient:
+        def __init__(self, token: str, **kwargs: Any) -> None:
+            self.token = token
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(telegram_backend, "run_main_loop", fake_run_main_loop)
+    monkeypatch.setattr(telegram_backend, "TelegramClient", _FakeClient)
+    inbox_path = tmp_path / "feedback.sqlite3"
+    transport_config = TelegramTransportSettings(
+        bot_token="token",
+        chat_id=321,
+        allowed_user_ids=[321],
+        voice_input_mode="codex_audio",
+        codex_audio_thread_id="0198fb00-0000-7000-8000-000000000001",
+        codex_audio_command="codex-test",
+        codex_audio_timeout_seconds=90,
+        codex_audio_startup_backlog="process",
+        lptracker_feedback={
+            "enabled": True,
+            "inbox_path": str(inbox_path),
+        },
+    )
+
+    telegram_backend.TelegramBackend().build_and_run(
+        transport_config=transport_config,
+        config_path=config_path,
+        runtime=runtime,
+        final_notify=False,
+        default_engine_override=None,
+    )
+
+    cfg = captured["cfg"]
+    assert cfg.voice_input_mode == "codex_audio"
+    assert cfg.codex_audio_thread_id == "0198fb00-0000-7000-8000-000000000001"
+    assert cfg.codex_audio_startup_backlog == "process"
+    assert cfg.codex_audio_bridge is not None
+    assert cfg.feedback_pipeline is not None
+    assert inbox_path.exists()
+
+
+def test_telegram_backend_rejects_triggers_in_native_codex_audio_mode(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "untether.toml"
+    config_path.write_text(
+        'transport = "telegram"\n\n'
+        "[transports.telegram]\n"
+        'bot_token = "token"\n'
+        "chat_id = 321\n"
+        "allowed_user_ids = [321]\n\n"
+        "[triggers]\n"
+        "enabled = true\n",
+        encoding="utf-8",
+    )
+    runner = ScriptRunner([Return(answer="must-not-run")], engine="codex")
+    runtime = TransportRuntime(
+        router=AutoRouter(
+            entries=[RunnerEntry(engine="codex", runner=runner)],
+            default_engine="codex",
+        ),
+        projects=ProjectsConfig(projects={}, default_project=None),
+    )
+    transport_config = TelegramTransportSettings(
+        bot_token="token",
+        chat_id=321,
+        allowed_user_ids=[321],
+        voice_input_mode="codex_audio",
+        codex_audio_thread_id="0198fb00-0000-7000-8000-000000000001",
+        lptracker_feedback={
+            "enabled": True,
+            "inbox_path": str(tmp_path / "feedback.sqlite3"),
+        },
+    )
+
+    with pytest.raises(ConfigError, match="forbids cron/webhook triggers"):
+        telegram_backend.TelegramBackend().build_and_run(
+            transport_config=transport_config,
+            config_path=config_path,
+            runtime=runtime,
+            final_notify=False,
+            default_engine_override=None,
+        )
+
+
+def test_telegram_backend_preserves_secretstr_for_lptracker_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = tmp_path / "untether.toml"
+    config_path.write_text(
+        'transport = "telegram"\n\n'
+        "[transports.telegram]\n"
+        'bot_token = "token"\n'
+        "chat_id = 321\n"
+        "allowed_user_ids = [321]\n",
+        encoding="utf-8",
+    )
+    runner = ScriptRunner([Return(answer="unused")], engine="codex")
+    runtime = TransportRuntime(
+        router=AutoRouter(
+            entries=[RunnerEntry(engine="codex", runner=runner)],
+            default_engine="codex",
+        ),
+        projects=ProjectsConfig(projects={}, default_project=None),
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_run_main_loop(cfg, **kwargs) -> None:
+        captured["cfg"] = cfg
+
+    class _FakeClient:
+        def __init__(self, token: str, **kwargs: Any) -> None:
+            self.token = token
+
+    class _FakeLPTrackerClient:
+        def __init__(self, credentials) -> None:
+            captured["credentials"] = credentials
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(telegram_backend, "run_main_loop", fake_run_main_loop)
+    monkeypatch.setattr(telegram_backend, "TelegramClient", _FakeClient)
+    monkeypatch.setattr(
+        telegram_backend,
+        "LPTrackerDirectAPIClient",
+        _FakeLPTrackerClient,
+    )
+    transport_config = TelegramTransportSettings(
+        bot_token="token",
+        chat_id=321,
+        allowed_user_ids=[321],
+        voice_transcription=True,
+        lptracker_feedback={
+            "enabled": True,
+            "inbox_path": str(tmp_path / "feedback.sqlite3"),
+            "mirror_enabled": True,
+            "lead_id": 42,
+            "login": "owner@example.test",
+            "password": "secret-password",
+        },
+    )
+
+    telegram_backend.TelegramBackend().build_and_run(
+        transport_config=transport_config,
+        config_path=config_path,
+        runtime=runtime,
+        final_notify=False,
+        default_engine_override=None,
+    )
+
+    credentials = captured["credentials"]
+    assert isinstance(credentials.login, SecretStr)
+    assert credentials.login.get_secret_value() == "owner@example.test"
+    assert "owner@example.test" not in repr(credentials)
 
 
 def test_detect_cli_version_returns_version(monkeypatch: pytest.MonkeyPatch) -> None:

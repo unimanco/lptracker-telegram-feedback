@@ -8,8 +8,16 @@ import anyio
 
 from .. import __version__
 from ..backends import EngineBackend
-from ..config import read_config
+from ..codex_audio_bridge import CodexAudioBridge
+from ..config import ConfigError, read_config
 from ..logging import get_logger
+from ..lptracker_feedback import (
+    LPTrackerCommentSink,
+    LPTrackerCredentials,
+    LPTrackerDirectAPIClient,
+    LPTrackerFeedbackPipeline,
+    SQLiteFeedbackInbox,
+)
 from ..markdown import MarkdownFormatter
 from ..runner_bridge import ExecBridgeConfig
 from ..settings import (
@@ -224,6 +232,16 @@ class TelegramBackend(TransportBackend):
         except (OSError, ValueError, KeyError) as exc:
             logger.debug("triggers.config.read_skipped", error=str(exc))
 
+        if (
+            settings.voice_input_mode == "codex_audio"
+            and trigger_config
+            and trigger_config.get("enabled")
+        ):
+            raise ConfigError(
+                "voice_input_mode='codex_audio' is a dedicated voice-only "
+                "transport and forbids cron/webhook triggers"
+            )
+
         startup_msg = _build_startup_message(
             runtime,
             chat_id=chat_id,
@@ -231,6 +249,11 @@ class TelegramBackend(TransportBackend):
             session_mode=settings.session_mode,
             trigger_config=trigger_config,
         )
+        if settings.voice_input_mode == "codex_audio":
+            startup_msg = (
+                "🎙 Бот замечаний запущен. Принимаю только голосовые сообщения "
+                "владельца в личном чате."
+            )
         progress_cfg = _load_progress_settings()
         bot = TelegramClient(token, group_chat_rps=progress_cfg.group_chat_rps)
         transport = TelegramTransport(bot)
@@ -269,6 +292,52 @@ class TelegramBackend(TransportBackend):
             send_file=_send_file_via_bot if _files_enabled else None,
             outbox_config=settings.files if _files_enabled else None,
         )
+
+        feedback_inbox: SQLiteFeedbackInbox | None = None
+        feedback_client: LPTrackerDirectAPIClient | None = None
+        feedback_pipeline: LPTrackerFeedbackPipeline | None = None
+        feedback_settings = settings.lptracker_feedback
+        if feedback_settings.enabled:
+            feedback_inbox = SQLiteFeedbackInbox(
+                Path(feedback_settings.inbox_path).expanduser()
+            )
+            mirror = None
+            if feedback_settings.mirror_enabled:
+                credentials = LPTrackerCredentials(
+                    base_url=feedback_settings.base_url,
+                    token=feedback_settings.token,
+                    login=feedback_settings.login,
+                    password=feedback_settings.password,
+                    service_name=feedback_settings.service_name,
+                )
+                feedback_client = LPTrackerDirectAPIClient(credentials)
+                assert feedback_settings.lead_id is not None
+                mirror = LPTrackerCommentSink(
+                    feedback_client,
+                    lead_id=feedback_settings.lead_id,
+                    subject=feedback_settings.subject,
+                )
+            feedback_pipeline = LPTrackerFeedbackPipeline(
+                feedback_inbox,
+                mirror=mirror,
+                dispatch_to_agent=feedback_settings.dispatch_to_agent,
+                mirror_required=feedback_settings.mirror_required,
+            )
+            recovered = feedback_pipeline.recover_dispatching_audio_as_unknown()
+            if recovered:
+                logger.warning(
+                    "feedback.audio.recovered_unknown",
+                    count=recovered,
+                )
+
+        codex_audio_bridge = None
+        if settings.voice_input_mode == "codex_audio":
+            codex_audio_bridge = CodexAudioBridge(
+                codex_executable=settings.codex_audio_command,
+                timeout_seconds=settings.codex_audio_timeout_seconds,
+                max_audio_bytes=int(settings.voice_max_bytes),
+            )
+
         cfg = TelegramBridgeConfig(
             bot=bot,
             runtime=runtime,
@@ -277,6 +346,7 @@ class TelegramBackend(TransportBackend):
             exec_cfg=exec_cfg,
             session_mode=settings.session_mode,
             show_resume_line=settings.show_resume_line,
+            voice_input_mode=settings.voice_input_mode,
             voice_transcription=settings.voice_transcription,
             voice_max_bytes=int(settings.voice_max_bytes),
             voice_transcription_model=settings.voice_transcription_model,
@@ -287,6 +357,11 @@ class TelegramBackend(TransportBackend):
             voice_transcription_url_allowlist=tuple(
                 settings.voice_transcription_url_allowlist
             ),
+            codex_audio_thread_id=settings.codex_audio_thread_id,
+            codex_audio_startup_backlog=settings.codex_audio_startup_backlog,
+            codex_audio_bridge=codex_audio_bridge,
+            feedback_pipeline=feedback_pipeline,
+            feedback_subject=feedback_settings.subject,
             forward_coalesce_s=settings.forward_coalesce_s,
             media_group_debounce_s=settings.media_group_debounce_s,
             allowed_user_ids=tuple(settings.allowed_user_ids),
@@ -297,13 +372,19 @@ class TelegramBackend(TransportBackend):
         )
 
         async def run_loop() -> None:
-            await run_main_loop(
-                cfg,
-                watch_config=runtime.watch_config,
-                default_engine_override=default_engine_override,
-                transport_id=self.id,
-                transport_config=settings,
-            )
+            try:
+                await run_main_loop(
+                    cfg,
+                    watch_config=runtime.watch_config,
+                    default_engine_override=default_engine_override,
+                    transport_id=self.id,
+                    transport_config=settings,
+                )
+            finally:
+                if feedback_client is not None:
+                    await feedback_client.close()
+                if feedback_inbox is not None:
+                    feedback_inbox.close()
 
         anyio.run(run_loop)
 

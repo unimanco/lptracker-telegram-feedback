@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import io
 import ipaddress
+import os
+import tempfile
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Protocol
 
 from openai import APIConnectionError, AsyncOpenAI, OpenAIError
@@ -15,7 +18,7 @@ from .types import TelegramIncomingMessage
 
 logger = get_logger(__name__)
 
-__all__ = ["transcribe_voice"]
+__all__ = ["download_voice_to_temp", "transcribe_voice"]
 
 VOICE_TRANSCRIPTION_DISABLED_HINT = (
     "voice transcription is disabled. enable it in config:\n"
@@ -37,6 +40,95 @@ VOICE_TRANSCRIPTION_CONNECTION_HINT = (
 # The OpenAI SDK retries connection errors twice by default; widen the window
 # so a brief blip self-heals before it ever reaches the user.
 _VOICE_MAX_RETRIES = 4
+
+
+async def download_voice_to_temp(
+    *,
+    bot: BotClient,
+    msg: TelegramIncomingMessage,
+    max_bytes: int | None,
+    reply: Callable[..., Awaitable[None]],
+    temp_dir: Path | None = None,
+) -> Path | None:
+    """Download one Telegram voice note to a private temporary OGG file.
+
+    Telegram reports the size before download, but the downloaded body is
+    checked again because the metadata is not authoritative. ``mkstemp`` plus
+    an explicit ``fchmod`` keeps the file private even under an unusual umask.
+    The caller owns the returned path and must unlink it after the terminal
+    Codex dispatch outcome.
+    """
+
+    voice = msg.voice
+    if voice is None:
+        return None
+    if (
+        max_bytes is not None
+        and voice.file_size is not None
+        and voice.file_size > max_bytes
+    ):
+        await reply(text="voice message is too large to process.")
+        return None
+    file_info = await bot.get_file(voice.file_id)
+    if file_info is None:
+        logger.warning(
+            "voice.file_info.failed",
+            file_id=voice.file_id,
+            file_size=voice.file_size,
+        )
+        await reply(text="failed to fetch voice file.")
+        return None
+    audio_bytes = await bot.download_file(file_info.file_path)
+    if audio_bytes is None:
+        logger.warning(
+            "voice.download.failed",
+            file_id=voice.file_id,
+            file_size=voice.file_size,
+            file_path=file_info.file_path,
+        )
+        await reply(text="failed to download voice file.")
+        return None
+    if max_bytes is not None and len(audio_bytes) > max_bytes:
+        await reply(text="voice message is too large to process.")
+        return None
+
+    fd = -1
+    path: Path | None = None
+    try:
+        fd, raw_path = tempfile.mkstemp(
+            prefix="untether-telegram-voice-",
+            suffix=".ogg",
+            dir=temp_dir,
+        )
+        path = Path(raw_path)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(audio_bytes)
+            handle.flush()
+        logger.debug(
+            "voice.download.saved_private",
+            audio_size=len(audio_bytes),
+            file_id=voice.file_id,
+        )
+        return path
+    except OSError as exc:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("voice.download.temp_cleanup_failed", exc_info=True)
+        logger.error(
+            "voice.download.temp_failed",
+            error=str(exc),
+            error_type=exc.__class__.__name__,
+            file_id=voice.file_id,
+        )
+        await reply(text="failed to prepare voice file.")
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 class VoiceTranscriber(Protocol):

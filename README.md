@@ -25,6 +25,13 @@
 
 ---
 
+> **LPTracker fork:** this branch adds a durable, allowlisted path from a
+> Telegram voice note to one exact existing Codex task using App Server
+> `localAudio`. It does not require a separate transcription API. See
+> [Telegram voice → Codex task](docs/how-to/lptracker-codex-audio.md).
+
+---
+
 Your AI coding agents need a terminal, but you don't need to sit at one. Untether runs on your machine and connects your agents to a Telegram bot. Send a task from your phone — by voice or text — and watch your agent work in real time. When it needs permission, tap a button. When it's done, read the result. No desk, no SSH, no screen sharing.
 
 <p align="center">

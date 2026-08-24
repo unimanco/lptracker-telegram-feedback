@@ -45,7 +45,7 @@ restart.
 
 | Section | Restart-required fields | Hot-reload |
 |---|---|---|
-| `transports.telegram` | `bot_token`, `chat_id`, `session_mode`, `topics`, `message_overflow` | everything else (`voice_*`, `show_resume_line`, `forward_coalesce_s`, `media_group_debounce_s`, `allowed_user_ids`, `files.*`) |
+| `transports.telegram` | `bot_token`, `chat_id`, `session_mode`, `topics`, `message_overflow`, `voice_input_mode`, `codex_audio_*`, `lptracker_feedback` | everything else (`voice_transcription*`, `voice_max_bytes`, `show_resume_line`, `forward_coalesce_s`, `media_group_debounce_s`, `allowed_user_ids`, `files.*`) |
 | `transports.telegram.topics` | whole section (treated as one unit) | — |
 | top-level `transport` | changing transport id | — |
 | `triggers` | `enabled` (master switch initialises the cron scheduler + webhook server at startup); `server.host`, `server.port` (socket bind at startup) | cron add/remove/edit, webhook add/remove/edit, `rate_limit`, `max_body_bytes`, `default_timezone`, per-cron `timezone`/`run_once`/`permission_mode` |
@@ -81,6 +81,7 @@ systemctl --user restart untether-dev    # dev
 | `allowed_user_ids` | int[] | (required, non-empty) | Allowed sender user ids. **Required for security as of v0.35.3** ([#377](https://github.com/littlebearapps/untether/issues/377)) — set to a non-empty list of Telegram user IDs (your own user id is the typical minimum). An empty list now triggers a hard `ConfigError` at startup unless you opt in to `allow_any_user = true` (see below). |
 | `allow_any_user` | bool | `false` | **Dev/demo escape hatch** ([#377](https://github.com/littlebearapps/untether/issues/377)). Set to `true` to keep the prior insecure-default behaviour where any Telegram user who knows the bot username can send commands. Logged at INFO on every boot (`security.allow_any_user`) so the deviation is visible in `journalctl`. Use only for hackathons, demos, or local dev. |
 | `message_overflow` | `"trim"`\|`"split"` | `"split"` | 🔄 How to handle long final responses. Restart-required. |
+| `voice_input_mode` | `"transcribe"`\|`"codex_audio"` | `"transcribe"` | 🔄 Select the existing transcription path or send the original recording to one exact Codex task. Restart-required. |
 | `forward_coalesce_s` | float | `1.0` | Quiet window for combining a prompt with immediately-following forwarded messages; set `0` to disable. |
 | `voice_transcription` | bool | `false` | Enable voice note transcription. |
 | `voice_max_bytes` | int | `10485760` | Max voice note size (bytes). |
@@ -89,10 +90,36 @@ systemctl --user restart untether-dev    # dev
 | `voice_transcription_url_allowlist` | string[] | `[]` | ([#381](https://github.com/littlebearapps/untether/issues/381)) CIDR/IP allowlist that opts specific private/loopback transcription endpoints back in past the SSRF guard — e.g. `["127.0.0.0/8"]` for a local Whisper server, or an Azure private-link range. Only consulted when `voice_transcription_base_url` is set. |
 | `voice_transcription_api_key` | string\|null | `null` | Override API key for voice transcription only. |
 | `voice_transcription_language` | string\|null | `null` | ([#638](https://github.com/littlebearapps/untether/issues/638)) Optional ISO-639-1 language hint (e.g. `"en"`) passed to the Whisper `language` param — stops wrong-language guesses on short voice notes. Unset = provider auto-detect. Hot-reloadable. |
+| `codex_audio_thread_id` | string\|null | `null` | 🔄 Exact existing Codex UUIDv7 task id. Required when `voice_input_mode = "codex_audio"`; titles and “last task” aliases are rejected. Restart-required. |
+| `codex_audio_command` | string | `"codex"` | 🔄 Codex executable used for the local App Server stdio connection. Restart-required. |
+| `codex_audio_timeout_seconds` | float | `1800` | 🔄 Bounded wait for a terminal App Server turn, 30–7200 seconds. Restart-required. |
+| `codex_audio_startup_backlog` | `"discard"`\|`"process"` | `"discard"` | 🔄 Explicitly opt the dedicated voice-only bot into processing Telegram voice notes received while the service was down. Restart-required. |
 | `session_mode` | `"stateless"`\|`"chat"` | `"stateless"` | 🔄 Auto-resume mode. See [workflow modes](modes.md) — `"chat"` for assistant/workspace, `"stateless"` for handoff. Restart-required. |
 | `show_resume_line` | bool | `true` | Show resume line in message footer. See [workflow modes](modes.md) — `false` for assistant/workspace, `true` for handoff. |
 
 When `allowed_user_ids` is set, updates without a sender id (for example, some channel posts) are ignored.
+
+### `transports.telegram.lptracker_feedback`
+
+🔄 Restart-required as a whole section. Native Codex audio requires this durable
+inbox, but keeps the live LPTracker mirror off.
+
+| Key | Type | Default | Notes |
+|-----|------|---------|-------|
+| `enabled` | bool | `false` | Enable the durable SQLite feedback intake. Required for `codex_audio`. |
+| `inbox_path` | string | `"~/.untether/lptracker-feedback/feedback.sqlite3"` | Private SQLite inbox and duplicate fence. |
+| `subject` | string | `"Лиза / тестовый звонок"` | Context label supplied to the feedback record. |
+| `dispatch_to_agent` | bool | `true` | Must remain enabled for native Codex audio. |
+| `mirror_enabled` | bool | `false` | Opt-in LPTracker comment mirror for the legacy `transcribe` path only. Live CRM write. |
+| `mirror_required` | bool | `false` | Block agent dispatch unless the optional mirror verifies. Requires `mirror_enabled`. |
+| `base_url` | string | `"https://direct.lptracker.ru"` | Official LPTracker Direct API endpoint; alternate hosts, paths, credentials, and insecure schemes are rejected. |
+| `lead_id` | int\|null | `null` | Exact dedicated lead used by the optional comment mirror. |
+| `token` | string\|null | `null` | Direct API token, stored as a masked secret. |
+| `login` / `password` | string\|null | `null` | Optional bounded reauthentication fallback; configure both or neither. |
+| `service_name` | string | `"Untether LPTracker Feedback"` | Direct API login client name. |
+
+See [Telegram voice → one Codex task](../how-to/lptracker-codex-audio.md)
+for the complete fail-closed configuration and acceptance checklist.
 
 ### `transports.telegram.topics`
 

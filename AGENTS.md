@@ -40,6 +40,26 @@ Use `EventFactory` for event construction. Never construct event dataclasses dir
 - Call `answerCallbackQuery` promptly to clear button spinners
 - Message limit 4096 chars; Untether splits long responses across multiple messages by default
 
+## LPTracker BotFather live-operation boundary
+
+For the LPTracker native-audio deployment, the signed-in Telegram account is
+not a general workspace. The only permitted account-side workflow is:
+
+1. the user personally completes QR/OTP/2FA authentication;
+2. open the verified `@BotFather` chat;
+3. create exactly one new dedicated feedback bot after action-time confirmation;
+4. open that newly created bot only to complete a harmless private acceptance
+   test.
+
+Do not open, read, reply to, search, forward, delete, or modify any other chat,
+contact, group, channel, profile, device, privacy setting, or existing bot. Do
+not revoke or rotate any existing bot. A username collision may be resolved
+inside the same creation flow, but starting a second successful bot creation is
+out of scope. Never print, commit, log, or persist the token anywhere except the
+dedicated local `0600` runtime config. Native audio must remain one-owner,
+private-chat-only, voice-only, exact-task-bound, and free of Telegram commands,
+files, topics, triggers, and external transcription providers.
+
 ## Testing
 
 ```sh

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -10,6 +11,10 @@ from typing import TYPE_CHECKING, cast
 import anyio
 from anyio.abc import TaskGroup
 
+from ..codex_audio_bridge import (
+    CodexAudioBridgeError,
+    CodexAudioOutcomeUnknownError,
+)
 from ..commands import list_command_ids
 from ..config import ConfigError
 from ..config_watch import ConfigReload
@@ -74,7 +79,7 @@ from .types import (
     TelegramIncomingMessage,
     TelegramIncomingUpdate,
 )
-from .voice import transcribe_voice
+from .voice import download_voice_to_temp, transcribe_voice
 
 logger = get_logger(__name__)
 
@@ -179,6 +184,10 @@ def _apply_trigger_permission_override(
 
 
 def _allowed_chat_ids(cfg: TelegramBridgeConfig) -> set[int]:
+    if cfg.voice_input_mode == "codex_audio":
+        # Dedicated native-audio mode is private-owner-only. Do not inherit
+        # project/group routing from the general Untether runtime.
+        return set(cfg.allowed_user_ids)
     allowed = set(cfg.chat_ids or ())
     allowed.add(cfg.chat_id)
     allowed.update(cfg.runtime.project_chat_ids())
@@ -221,7 +230,8 @@ async def _notify_restart_required(cfg: TelegramBridgeConfig, keys: list[str]) -
         "Run: `systemctl --user restart untether`"
     )
     targets: set[int] = set()
-    targets.update(cfg.runtime.project_chat_ids())
+    if cfg.voice_input_mode != "codex_audio":
+        targets.update(cfg.runtime.project_chat_ids())
     targets.update(cfg.allowed_user_ids or ())
     if not targets:
         targets.add(cfg.chat_id)
@@ -279,7 +289,8 @@ async def _notify_reload_applied(
         path=path, hot_keys=hot_keys, restart_keys=restart_keys
     )
     targets: set[int] = set()
-    targets.update(cfg.runtime.project_chat_ids())
+    if cfg.voice_input_mode != "codex_audio":
+        targets.update(cfg.runtime.project_chat_ids())
     targets.update(cfg.allowed_user_ids or ())
     if not targets:
         targets.add(cfg.chat_id)
@@ -584,6 +595,186 @@ def _init_quarantine_store(config_path: Path) -> None:
         logger.warning("quarantine.startup_init_failed", exc_info=True)
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+async def _handle_codex_audio_voice(
+    cfg: TelegramBridgeConfig,
+    msg: TelegramIncomingMessage,
+    *,
+    reply: Callable[..., Awaitable[None]],
+) -> None:
+    """Durably submit one original Telegram OGG to an exact Codex task.
+
+    The durable inbox claim happens before the App Server call. A duplicate,
+    unknown result, or crash-left ``dispatching`` row is therefore fenced from
+    automatic replay. The private temporary audio file is removed after every
+    terminal path.
+    """
+
+    bridge = cfg.codex_audio_bridge
+    pipeline = cfg.feedback_pipeline
+    thread_id = cfg.codex_audio_thread_id
+    if bridge is None or pipeline is None or not thread_id:
+        logger.error(
+            "feedback.audio.not_configured",
+            bridge_configured=bridge is not None,
+            pipeline_configured=pipeline is not None,
+            thread_configured=bool(thread_id),
+        )
+        await reply(text="Codex audio intake is not configured.")
+        return
+    if msg.sender_id is None or msg.sender_id <= 0:
+        logger.warning(
+            "feedback.audio.sender_missing",
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+        )
+        await reply(text="Could not verify the sender of this voice message.")
+        return
+
+    audio_path = await download_voice_to_temp(
+        bot=cfg.bot,
+        msg=msg,
+        max_bytes=cfg.voice_max_bytes,
+        reply=reply,
+    )
+    if audio_path is None:
+        return
+
+    feedback_id: str | None = None
+    try:
+        audio_sha256 = _sha256_file(audio_path)
+        intake = await pipeline.record_audio_intake(
+            msg.chat_id,
+            msg.message_id,
+            msg.update_id if msg.update_id is not None else 0,
+            msg.sender_id,
+            cfg.feedback_subject,
+            audio_path,
+            audio_sha256,
+        )
+        feedback_id = intake.feedback_id
+        if not intake.should_dispatch:
+            logger.info(
+                "feedback.audio.duplicate_fenced",
+                feedback_id=feedback_id,
+                status=intake.status,
+            )
+            await reply(
+                text=(
+                    "This voice message was already accepted; "
+                    "no duplicate Codex turn was sent."
+                )
+            )
+            return
+
+        try:
+            await reply(
+                text=(
+                    "🎙 Принято. Передаю в закреплённую задачу Codex. "
+                    "Если она занята, сообщение подождёт в пределах таймаута."
+                )
+            )
+        except Exception:  # noqa: BLE001 - acknowledgement is best effort
+            logger.warning(
+                "feedback.audio.ack_failed",
+                feedback_id=feedback_id,
+                exc_info=True,
+            )
+
+        try:
+            receipt = await bridge.dispatch(
+                thread_id=thread_id,
+                audio_path=audio_path,
+            )
+        except CodexAudioOutcomeUnknownError as exc:
+            pipeline.mark_audio_unknown(feedback_id)
+            logger.warning(
+                "feedback.audio.outcome_unknown",
+                feedback_id=feedback_id,
+                thread_id=thread_id,
+                turn_id=exc.turn_id,
+            )
+            await reply(text=str(exc))
+            return
+        except CodexAudioBridgeError as exc:
+            # The request is known not to have been accepted, but the durable
+            # job is still fenced as unknown. Automatic retry is intentionally
+            # absent; the operator can reconcile the exact target task first.
+            pipeline.mark_audio_unknown(feedback_id)
+            logger.warning(
+                "feedback.audio.dispatch_rejected",
+                feedback_id=feedback_id,
+                thread_id=thread_id,
+                error_type=exc.__class__.__name__,
+            )
+            await reply(text=str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - fence ambiguous external call
+            pipeline.mark_audio_unknown(feedback_id)
+            logger.error(
+                "feedback.audio.dispatch_failed",
+                feedback_id=feedback_id,
+                thread_id=thread_id,
+                error=str(exc),
+                error_type=exc.__class__.__name__,
+            )
+            await reply(
+                text=(
+                    "Codex audio dispatch failed with an unknown outcome. "
+                    "Check the target task before sending it again."
+                )
+            )
+            return
+
+        pipeline.mark_audio_completed(feedback_id)
+        logger.info(
+            "feedback.audio.completed",
+            feedback_id=feedback_id,
+            thread_id=receipt.thread_id,
+            turn_id=receipt.turn_id,
+            status=receipt.status,
+        )
+        if receipt.status == "completed":
+            final_text = receipt.final_text.strip()
+            if len(final_text) > 3500:
+                final_text = final_text[:3499] + "…"
+            reply_text = "✅ Voice feedback was handled in the bound Codex task."
+            if final_text:
+                reply_text += f"\n\n{final_text}"
+        else:
+            detail = (receipt.error or receipt.final_text).strip()
+            reply_text = f"⚠️ Codex audio turn ended as {receipt.status}."
+            if detail:
+                reply_text += f"\n\n{detail[:3500]}"
+        await reply(text=reply_text)
+    except Exception as exc:  # noqa: BLE001 - durable intake must fail closed
+        logger.error(
+            "feedback.audio.intake_failed",
+            feedback_id=feedback_id,
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            error=str(exc),
+            error_type=exc.__class__.__name__,
+        )
+        await reply(text="Could not record this voice message safely.")
+    finally:
+        try:
+            audio_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning(
+                "feedback.audio.temp_cleanup_failed",
+                feedback_id=feedback_id,
+                exc_info=True,
+            )
+
+
 async def poll_updates(
     cfg: TelegramBridgeConfig,
     *,
@@ -612,8 +803,21 @@ async def poll_updates(
         offset_writer = DebouncedOffsetWriter(offset_path)
         _init_quarantine_store(config_path)
 
-    offset = await _drain_backlog(cfg, offset)
-    await _cleanup_orphan_progress(cfg)
+    if (
+        cfg.voice_input_mode == "codex_audio"
+        and cfg.codex_audio_startup_backlog == "process"
+    ):
+        # Explicit operator opt-in for a dedicated voice-only feedback bot.
+        # The route ignores all stale text/commands, and the durable audio-job
+        # claim prevents a replayed Telegram update from creating a second turn.
+        logger.warning(
+            "startup.backlog.processing_enabled",
+            mode="codex_audio_voice_only",
+        )
+    else:
+        offset = await _drain_backlog(cfg, offset)
+    if cfg.voice_input_mode != "codex_audio":
+        await _cleanup_orphan_progress(cfg)
     await _send_startup(cfg)
 
     # Signal systemd that Untether is ready to receive traffic. No-op on
@@ -1497,7 +1701,8 @@ async def run_main_loop(
                 resolved_scope=state.resolved_topics_scope,
                 state_path=str(resolve_state_path(config_path)),
             )
-        await set_command_menu(cfg)
+        if cfg.voice_input_mode != "codex_audio":
+            await set_command_menu(cfg)
         try:
             me = await cfg.bot.get_me()
         except Exception as exc:  # noqa: BLE001
@@ -1545,7 +1750,8 @@ async def run_main_loop(
             async def handle_reload(reload: ConfigReload) -> None:
                 refresh_commands()
                 refresh_topics_scope()
-                await set_command_menu(cfg)
+                if cfg.voice_input_mode != "codex_audio":
+                    await set_command_menu(cfg)
                 # #547 axis 2 / #548: accumulate the keys that actually
                 # changed in this reload so the broadcast at the end of
                 # handle_reload can tell the user (and any agent reading
@@ -1894,12 +2100,13 @@ async def run_main_loop(
             # --- /at one-shot delayed runs (#288) ---
             from . import at_scheduler
 
-            at_scheduler.install(
-                tg,
-                run_job,
-                cfg.exec_cfg.transport,
-                cfg.chat_id,
-            )
+            if cfg.voice_input_mode != "codex_audio":
+                at_scheduler.install(
+                    tg,
+                    run_job,
+                    cfg.exec_cfg.transport,
+                    cfg.chat_id,
+                )
 
             # --- /loop and ScheduleWakeup observation (#289) ---
             from .. import loop_scheduler
@@ -1919,18 +2126,23 @@ async def run_main_loop(
                         return True
                 return False
 
-            loop_scheduler.install(
-                tg,
-                run_job,
-                cfg.exec_cfg.transport,
-                cfg.chat_id,
-                state_path=loop_state_path,
-                is_chat_busy=_is_chat_busy,
-            )
+            if cfg.voice_input_mode != "codex_audio":
+                loop_scheduler.install(
+                    tg,
+                    run_job,
+                    cfg.exec_cfg.transport,
+                    cfg.chat_id,
+                    state_path=loop_state_path,
+                    is_chat_busy=_is_chat_busy,
+                )
 
             # --- Trigger system (webhooks + cron) ---
             trigger_manager: TriggerManager | None = None
-            if cfg.trigger_config and cfg.trigger_config.get("enabled"):
+            if (
+                cfg.voice_input_mode != "codex_audio"
+                and cfg.trigger_config
+                and cfg.trigger_config.get("enabled")
+            ):
                 from ..triggers.cron import run_cron_scheduler
                 from ..triggers.dispatcher import TriggerDispatcher
                 from ..triggers.manager import TriggerManager
@@ -2345,6 +2557,28 @@ async def run_main_loop(
 
             async def route_message(msg: TelegramIncomingMessage) -> None:
                 reply = make_reply(cfg, msg)
+                if cfg.voice_input_mode == "codex_audio" and (
+                    msg.chat_type != "private" or msg.chat_id != cfg.chat_id
+                ):
+                    logger.info(
+                        "feedback.audio.non_private_ignored",
+                        chat_id=msg.chat_id,
+                        message_id=msg.message_id,
+                        chat_type=msg.chat_type,
+                    )
+                    return
+                if cfg.voice_input_mode == "codex_audio" and msg.voice is None:
+                    # Native feedback mode is intentionally a dedicated,
+                    # voice-only ingress. In particular, preserving its startup
+                    # backlog must never replay stale text commands into the
+                    # normal Untether engine path.
+                    logger.info(
+                        "feedback.audio.non_voice_ignored",
+                        chat_id=msg.chat_id,
+                        message_id=msg.message_id,
+                    )
+                    await reply(text="This feedback bot accepts voice messages only.")
+                    return
                 classification = _classify_message(msg, files_enabled=cfg.files.enabled)
                 text = classification.text
                 is_voice_transcribed = False
@@ -2429,6 +2663,10 @@ async def run_main_loop(
                 ):
                     return
 
+                if msg.voice is not None and cfg.voice_input_mode == "codex_audio":
+                    await _handle_codex_audio_voice(cfg, msg, reply=reply)
+                    return
+
                 listen_mode = await resolve_listen_mode(
                     chat_id=chat_id,
                     thread_id=msg.thread_id,
@@ -2468,6 +2706,76 @@ async def run_main_loop(
                     if text is None:
                         return
                     is_voice_transcribed = True
+                    feedback_pipeline = cfg.feedback_pipeline
+                    if feedback_pipeline is not None:
+                        if msg.sender_id is None or msg.sender_id <= 0:
+                            logger.warning(
+                                "feedback.transcript.sender_missing",
+                                chat_id=msg.chat_id,
+                                message_id=msg.message_id,
+                            )
+                            await reply(
+                                text=(
+                                    "Could not verify the sender, so this voice "
+                                    "feedback was not dispatched."
+                                )
+                            )
+                            return
+                        try:
+                            feedback_receipt = (
+                                await feedback_pipeline.record_and_mirror(
+                                    chat_id=msg.chat_id,
+                                    message_id=msg.message_id,
+                                    update_id=(
+                                        msg.update_id
+                                        if msg.update_id is not None
+                                        else 0
+                                    ),
+                                    sender_id=msg.sender_id,
+                                    subject=cfg.feedback_subject,
+                                    transcript=text,
+                                )
+                            )
+                            if not feedback_receipt.should_dispatch:
+                                logger.info(
+                                    "feedback.transcript.dispatch_fenced",
+                                    feedback_id=feedback_receipt.feedback_id,
+                                    duplicate=feedback_receipt.duplicate,
+                                    mirror_status=feedback_receipt.mirror_status,
+                                )
+                                if feedback_receipt.duplicate:
+                                    acknowledgement = (
+                                        "This voice feedback was already accepted; "
+                                        "no duplicate agent run was sent."
+                                    )
+                                else:
+                                    acknowledgement = (
+                                        "This voice feedback was saved, but its "
+                                        "LPTracker mirror/dispatch gate is closed; "
+                                        "no agent run was sent."
+                                    )
+                                await reply(text=acknowledgement)
+                                return
+                            # Mark before handing the text to the normal runner.
+                            # If routing later has an ambiguous outcome, a Telegram
+                            # redelivery cannot create a blind duplicate agent turn.
+                            feedback_pipeline.mark_agent_dispatched(
+                                feedback_receipt.feedback_id
+                            )
+                        except Exception as exc:  # noqa: BLE001 - fail closed
+                            logger.error(
+                                "feedback.transcript.intake_failed",
+                                chat_id=msg.chat_id,
+                                message_id=msg.message_id,
+                                error_type=exc.__class__.__name__,
+                            )
+                            await reply(
+                                text=(
+                                    "Could not record this voice feedback safely; "
+                                    "no agent run was sent."
+                                )
+                            )
+                            return
                     if cfg.voice_show_transcription:
                         await reply(text=f"🎙 {text}")
                 if msg.document is not None:
@@ -2700,6 +3008,17 @@ async def run_main_loop(
                             sender_id=sender_id,
                         )
                         return
+                if (
+                    cfg.voice_input_mode == "codex_audio"
+                    and update.chat_id != cfg.chat_id
+                ):
+                    logger.debug(
+                        "update.ignored",
+                        reason="native_audio_private_chat_only",
+                        chat_id=update.chat_id,
+                        sender_id=update.sender_id,
+                    )
+                    return
                 if update.update_id is not None:
                     update_id = update.update_id
                     if update_id in state.seen_update_ids:
@@ -2732,6 +3051,16 @@ async def run_main_loop(
                     if len(state.seen_messages_order) > _SEEN_MESSAGES_LIMIT:
                         oldest = state.seen_messages_order.popleft()
                         state.seen_message_keys.discard(oldest)
+                if cfg.voice_input_mode == "codex_audio" and isinstance(
+                    update, TelegramCallbackQuery
+                ):
+                    logger.info(
+                        "feedback.audio.callback_ignored",
+                        chat_id=update.chat_id,
+                        message_id=update.message_id,
+                    )
+                    await _safe_answer_callback(update.callback_query_id)
+                    return
                 if isinstance(update, TelegramCallbackQuery):
                     if update.data == CANCEL_CALLBACK_DATA:
                         tg.start_soon(

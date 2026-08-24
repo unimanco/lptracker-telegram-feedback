@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+from untether.telegram import client_api as client_api_module
 from untether.telegram.api_models import User
 from untether.telegram.client_api import (
     HttpBotClient,
@@ -17,6 +18,78 @@ def _response() -> httpx.Response:
 def test_retry_after_from_payload() -> None:
     assert retry_after_from_payload({}) is None
     assert retry_after_from_payload({"parameters": {"retry_after": 2}}) == 2.0
+
+
+class _CaptureLogger:
+    def __init__(self) -> None:
+        self.records: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    def __getattr__(self, level: str):
+        def record(*args: object, **kwargs: object) -> None:
+            self.records.append((level, args, kwargs))
+
+        return record
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("download", [False, True])
+async def test_telegram_http_errors_never_log_bot_token(
+    monkeypatch: pytest.MonkeyPatch,
+    download: bool,
+) -> None:
+    token = "123456789:VERY_SECRET_BOT_TOKEN"
+    capture = _CaptureLogger()
+    monkeypatch.setattr(client_api_module, "logger", capture)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text=f"server echoed {token}", request=request)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = HttpBotClient(token, http_client=http_client)
+    try:
+        if download:
+            assert await client.download_file("voice/file.ogg") is None
+        else:
+            assert await client.send_message(1, "hello") is None
+    finally:
+        await http_client.aclose()
+
+    rendered = repr(capture.records)
+    assert token not in rendered
+    assert "VERY_SECRET_BOT_TOKEN" not in rendered
+    assert "bot[REDACTED]/" in rendered
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("download", [False, True])
+async def test_telegram_network_errors_never_log_bot_token(
+    monkeypatch: pytest.MonkeyPatch,
+    download: bool,
+) -> None:
+    token = "123456789:VERY_SECRET_BOT_TOKEN"
+    capture = _CaptureLogger()
+    monkeypatch.setattr(client_api_module, "logger", capture)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"connection failed for {request.url}",
+            request=request,
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = HttpBotClient(token, http_client=http_client)
+    try:
+        if download:
+            assert await client.download_file("voice/file.ogg") is None
+        else:
+            assert await client.send_message(1, "hello") is None
+    finally:
+        await http_client.aclose()
+
+    rendered = repr(capture.records)
+    assert token not in rendered
+    assert "VERY_SECRET_BOT_TOKEN" not in rendered
+    assert "bot[REDACTED]/" in rendered
 
 
 def test_parse_envelope_invalid_payload() -> None:

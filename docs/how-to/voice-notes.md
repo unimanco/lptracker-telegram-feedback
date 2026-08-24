@@ -2,6 +2,10 @@
 
 Dictate coding tasks hands-free — while walking, driving, or away from a keyboard. Untether transcribes your Telegram voice notes via a Whisper-compatible endpoint and runs them as normal text prompts.
 
+If you want to pass the original OGG directly to one existing Codex task without
+a separate STT provider, use the fork's
+[Codex audio mode](lptracker-codex-audio.md) instead.
+
 ## Enable transcription
 
 === "untether config"

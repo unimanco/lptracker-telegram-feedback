@@ -5,6 +5,8 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
+from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -120,6 +122,80 @@ class TelegramFilesSettings(BaseModel):
         return value
 
 
+class LPTrackerFeedbackSettings(BaseModel):
+    """Durable Telegram voice-feedback intake with an optional CRM mirror.
+
+    The local SQLite inbox is always the source of truth.  LPTracker mirroring
+    is deliberately opt-in because even a comment is a live CRM write.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    enabled: bool = False
+    inbox_path: NonEmptyStr = "~/.untether/lptracker-feedback/feedback.sqlite3"
+    subject: NonEmptyStr = "Лиза / тестовый звонок"
+    dispatch_to_agent: bool = True
+
+    mirror_enabled: bool = False
+    mirror_required: bool = False
+    base_url: NonEmptyStr = "https://direct.lptracker.ru"
+    lead_id: StrictInt | None = None
+    token: SecretStr | None = None
+    login: SecretStr | None = None
+    password: SecretStr | None = None
+    service_name: NonEmptyStr = "Untether LPTracker Feedback"
+
+    @field_validator("base_url", mode="after")
+    @classmethod
+    def _validate_direct_api_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "direct.lptracker.ru"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path.rstrip("/")
+        ):
+            raise ValueError(
+                "LPTracker feedback base_url must be https://direct.lptracker.ru"
+            )
+        return "https://direct.lptracker.ru"
+
+    @field_validator("token", "login", "password", mode="after")
+    @classmethod
+    def _normalise_optional_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        secret = value.get_secret_value().strip()
+        if not secret:
+            return None
+        if not secret.isprintable():
+            raise ValueError("LPTracker credentials contain control characters")
+        return SecretStr(secret)
+
+    @model_validator(mode="after")
+    def _validate_mirror_contract(self) -> LPTrackerFeedbackSettings:
+        if self.mirror_required and not self.mirror_enabled:
+            raise ValueError("mirror_required=true requires mirror_enabled=true")
+        if not self.mirror_enabled:
+            return self
+        if self.lead_id is None or self.lead_id <= 0:
+            raise ValueError("mirror_enabled=true requires a positive lead_id")
+        has_token = self.token is not None
+        has_login = self.login is not None
+        has_password = self.password is not None
+        if has_login != has_password:
+            raise ValueError("LPTracker login and password must be configured together")
+        if not has_token and not (has_login and has_password):
+            raise ValueError(
+                "mirror_enabled=true requires token or a login/password fallback"
+            )
+        return self
+
+
 class TelegramTransportSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -136,6 +212,12 @@ class TelegramTransportSettings(BaseModel):
             "session_mode",
             "topics",
             "message_overflow",
+            "voice_input_mode",
+            "codex_audio_thread_id",
+            "codex_audio_command",
+            "codex_audio_timeout_seconds",
+            "codex_audio_startup_backlog",
+            "lptracker_feedback",
         }
     )
 
@@ -153,10 +235,21 @@ class TelegramTransportSettings(BaseModel):
     # visible in journalctl.
     allow_any_user: bool = False
     message_overflow: Literal["trim", "split"] = "split"
+    # ``transcribe`` preserves Untether's existing OpenAI-compatible STT path.
+    # ``codex_audio`` sends the original Telegram OGG to one explicitly bound
+    # Codex App Server thread; no separate transcription provider is needed.
+    voice_input_mode: Literal["transcribe", "codex_audio"] = "transcribe"
     voice_transcription: bool = False
     voice_max_bytes: StrictInt = 10 * 1024 * 1024
     voice_transcription_model: NonEmptyStr = "gpt-4o-mini-transcribe"
     voice_transcription_base_url: NonEmptyStr | None = None
+    codex_audio_thread_id: NonEmptyStr | None = None
+    codex_audio_command: NonEmptyStr = "codex"
+    codex_audio_timeout_seconds: float = Field(default=1800.0, ge=30, le=7200)
+    # Processing pending voice updates after a restart can enqueue old user
+    # instructions. Keep the upstream discard behaviour unless the operator
+    # explicitly opts this dedicated, voice-only bot into durable replay.
+    codex_audio_startup_backlog: Literal["discard", "process"] = "discard"
     # #378: SecretStr (parity with bot_token from #196) — masks repr()/str()/
     # tracebacks/structlog. Access the raw value via .get_secret_value() at the
     # transport boundary (telegram/loop.py before passing to OpenAI SDK).
@@ -171,6 +264,9 @@ class TelegramTransportSettings(BaseModel):
     # voice_transcription_base_url — lets operators opt in to private endpoints
     # (e.g. an Azure private-link range) that would otherwise be blocked.
     voice_transcription_url_allowlist: list[str] = Field(default_factory=list)
+    lptracker_feedback: LPTrackerFeedbackSettings = Field(
+        default_factory=LPTrackerFeedbackSettings
+    )
     session_mode: Literal["stateless", "chat"] = "stateless"
     show_resume_line: bool = True
     forward_coalesce_s: float = Field(default=1.0, ge=0)
@@ -245,6 +341,23 @@ class TelegramTransportSettings(BaseModel):
             )
         return code
 
+    @field_validator("codex_audio_thread_id", mode="after")
+    @classmethod
+    def _validate_codex_audio_thread_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            parsed = UUID(value)
+        except ValueError as exc:
+            raise ValueError(
+                "codex_audio_thread_id must be an exact Codex UUIDv7 task id"
+            ) from exc
+        if parsed.version != 7 or str(parsed) != value.lower():
+            raise ValueError(
+                "codex_audio_thread_id must be an exact Codex UUIDv7 task id"
+            )
+        return str(parsed)
+
     @model_validator(mode="after")
     def _validate_voice_base_url_ssrf(self) -> TelegramTransportSettings:
         """#381: fast-fail at config load for an obviously-unsafe voice
@@ -293,6 +406,78 @@ class TelegramTransportSettings(BaseModel):
                 "non-empty list of Telegram user IDs, or pass "
                 "`allow_any_user = true` to opt in to an open bot (dev/demo "
                 "only)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_feedback_voice_mode(self) -> TelegramTransportSettings:
+        feedback = self.lptracker_feedback
+        if self.voice_input_mode == "codex_audio":
+            if self.allow_any_user:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' forbids allow_any_user=true"
+                )
+            if len(self.allowed_user_ids) != 1:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires exactly one "
+                    "allowed_user_id"
+                )
+            if self.chat_id != self.allowed_user_ids[0]:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires chat_id to equal "
+                    "the sole allowed_user_id for a private owner chat"
+                )
+            if self.session_mode != "stateless":
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires session_mode='stateless'"
+                )
+            if self.topics.enabled:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' forbids Telegram topics"
+                )
+            if self.files.enabled:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' forbids Telegram file transfer"
+                )
+            inbox_path = Path(feedback.inbox_path).expanduser()
+            if str(feedback.inbox_path) == ":memory:" or not inbox_path.is_absolute():
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires an absolute, "
+                    "durable lptracker_feedback.inbox_path"
+                )
+            if (
+                self.voice_transcription
+                or self.voice_transcription_base_url is not None
+                or self.voice_transcription_api_key is not None
+            ):
+                raise ValueError(
+                    "voice_input_mode='codex_audio' forbids the external "
+                    "transcription path"
+                )
+            if not feedback.enabled:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires "
+                    "lptracker_feedback.enabled=true for durable intake"
+                )
+            if not feedback.dispatch_to_agent:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires "
+                    "lptracker_feedback.dispatch_to_agent=true"
+                )
+            if self.codex_audio_thread_id is None:
+                raise ValueError(
+                    "voice_input_mode='codex_audio' requires codex_audio_thread_id"
+                )
+            if feedback.mirror_enabled:
+                raise ValueError(
+                    "LPTracker comment mirroring requires the transcribe mode; "
+                    "in codex_audio mode the bound Codex task owns LPTracker work"
+                )
+            return self
+        if feedback.enabled and not self.voice_transcription:
+            raise ValueError(
+                "lptracker_feedback.enabled=true in transcribe mode requires "
+                "voice_transcription=true"
             )
         return self
 
