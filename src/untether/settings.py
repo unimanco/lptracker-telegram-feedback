@@ -237,8 +237,11 @@ class TelegramTransportSettings(BaseModel):
     message_overflow: Literal["trim", "split"] = "split"
     # ``transcribe`` preserves Untether's existing OpenAI-compatible STT path.
     # ``codex_audio`` sends the original Telegram OGG to one explicitly bound
-    # Codex App Server thread; no separate transcription provider is needed.
-    voice_input_mode: Literal["transcribe", "codex_audio"] = "transcribe"
+    # Codex App Server thread. ``codex_transcript`` first transcribes the voice
+    # note, then sends a locked-down text feedback prompt to the exact thread.
+    voice_input_mode: Literal["transcribe", "codex_audio", "codex_transcript"] = (
+        "transcribe"
+    )
     voice_transcription: bool = False
     voice_max_bytes: StrictInt = 10 * 1024 * 1024
     voice_transcription_model: NonEmptyStr = "gpt-4o-mini-transcribe"
@@ -412,40 +415,44 @@ class TelegramTransportSettings(BaseModel):
     @model_validator(mode="after")
     def _validate_feedback_voice_mode(self) -> TelegramTransportSettings:
         feedback = self.lptracker_feedback
-        if self.voice_input_mode == "codex_audio":
+        if self.voice_input_mode in {"codex_audio", "codex_transcript"}:
             if self.allow_any_user:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' forbids allow_any_user=true"
+                    f"voice_input_mode='{self.voice_input_mode}' forbids "
+                    "allow_any_user=true"
                 )
             if len(self.allowed_user_ids) != 1:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires exactly one "
+                    f"voice_input_mode='{self.voice_input_mode}' requires exactly one "
                     "allowed_user_id"
                 )
             if self.chat_id != self.allowed_user_ids[0]:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires chat_id to equal "
-                    "the sole allowed_user_id for a private owner chat"
+                    f"voice_input_mode='{self.voice_input_mode}' requires chat_id "
+                    "to equal the sole allowed_user_id for a private owner chat"
                 )
             if self.session_mode != "stateless":
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires session_mode='stateless'"
+                    f"voice_input_mode='{self.voice_input_mode}' requires "
+                    "session_mode='stateless'"
                 )
             if self.topics.enabled:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' forbids Telegram topics"
+                    f"voice_input_mode='{self.voice_input_mode}' forbids "
+                    "Telegram topics"
                 )
             if self.files.enabled:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' forbids Telegram file transfer"
+                    f"voice_input_mode='{self.voice_input_mode}' forbids "
+                    "Telegram file transfer"
                 )
             inbox_path = Path(feedback.inbox_path).expanduser()
             if str(feedback.inbox_path) == ":memory:" or not inbox_path.is_absolute():
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires an absolute, "
-                    "durable lptracker_feedback.inbox_path"
+                    f"voice_input_mode='{self.voice_input_mode}' requires an "
+                    "absolute, durable lptracker_feedback.inbox_path"
                 )
-            if (
+            if self.voice_input_mode == "codex_audio" and (
                 self.voice_transcription
                 or self.voice_transcription_base_url is not None
                 or self.voice_transcription_api_key is not None
@@ -454,24 +461,37 @@ class TelegramTransportSettings(BaseModel):
                     "voice_input_mode='codex_audio' forbids the external "
                     "transcription path"
                 )
+            if self.voice_input_mode == "codex_transcript":
+                if not self.voice_transcription:
+                    raise ValueError(
+                        "voice_input_mode='codex_transcript' requires "
+                        "voice_transcription=true"
+                    )
+                if self.voice_transcription_api_key is None:
+                    raise ValueError(
+                        "voice_input_mode='codex_transcript' requires "
+                        "voice_transcription_api_key"
+                    )
             if not feedback.enabled:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires "
+                    f"voice_input_mode='{self.voice_input_mode}' requires "
                     "lptracker_feedback.enabled=true for durable intake"
                 )
             if not feedback.dispatch_to_agent:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires "
+                    f"voice_input_mode='{self.voice_input_mode}' requires "
                     "lptracker_feedback.dispatch_to_agent=true"
                 )
             if self.codex_audio_thread_id is None:
                 raise ValueError(
-                    "voice_input_mode='codex_audio' requires codex_audio_thread_id"
+                    f"voice_input_mode='{self.voice_input_mode}' requires "
+                    "codex_audio_thread_id"
                 )
             if feedback.mirror_enabled:
                 raise ValueError(
                     "LPTracker comment mirroring requires the transcribe mode; "
-                    "in codex_audio mode the bound Codex task owns LPTracker work"
+                    f"in {self.voice_input_mode} mode the bound Codex task owns "
+                    "LPTracker work"
                 )
             return self
         if feedback.enabled and not self.voice_transcription:

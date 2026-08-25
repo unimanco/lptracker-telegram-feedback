@@ -389,6 +389,77 @@ def test_telegram_backend_builds_native_codex_audio_pipeline(
     assert inbox_path.exists()
 
 
+def test_telegram_backend_builds_codex_transcript_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "untether.toml"
+    config_path.write_text(
+        'transport = "telegram"\n\n'
+        "[transports.telegram]\n"
+        'bot_token = "token"\n'
+        "chat_id = 321\n"
+        "allowed_user_ids = [321]\n",
+        encoding="utf-8",
+    )
+    runner = ScriptRunner([Return(answer="unused")], engine="codex")
+    runtime = TransportRuntime(
+        router=AutoRouter(
+            entries=[RunnerEntry(engine="codex", runner=runner)],
+            default_engine="codex",
+        ),
+        projects=ProjectsConfig(projects={}, default_project=None),
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_run_main_loop(cfg, **kwargs) -> None:
+        captured["cfg"] = cfg
+        captured["kwargs"] = kwargs
+
+    class _FakeClient:
+        def __init__(self, token: str, **kwargs: Any) -> None:
+            self.token = token
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(telegram_backend, "run_main_loop", fake_run_main_loop)
+    monkeypatch.setattr(telegram_backend, "TelegramClient", _FakeClient)
+    inbox_path = tmp_path / "feedback.sqlite3"
+    transport_config = TelegramTransportSettings(
+        bot_token="token",
+        chat_id=321,
+        allowed_user_ids=[321],
+        voice_input_mode="codex_transcript",
+        voice_transcription=True,
+        voice_transcription_model="openai/whisper-1",
+        voice_transcription_base_url="https://openrouter.ai/api/v1",
+        voice_transcription_api_key="or-secret",
+        codex_audio_thread_id="0198fb00-0000-7000-8000-000000000001",
+        codex_audio_command="codex-test",
+        lptracker_feedback={
+            "enabled": True,
+            "inbox_path": str(inbox_path),
+        },
+    )
+
+    telegram_backend.TelegramBackend().build_and_run(
+        transport_config=transport_config,
+        config_path=config_path,
+        runtime=runtime,
+        final_notify=False,
+        default_engine_override=None,
+    )
+
+    cfg = captured["cfg"]
+    assert cfg.voice_input_mode == "codex_transcript"
+    assert cfg.codex_audio_thread_id == "0198fb00-0000-7000-8000-000000000001"
+    assert cfg.voice_transcription is True
+    assert cfg.codex_audio_bridge is not None
+    assert cfg.feedback_pipeline is not None
+    assert "Помощник для настройки бота Лизы" in cfg.startup_msg
+    assert inbox_path.exists()
+
+
 def test_telegram_backend_rejects_triggers_in_native_codex_audio_mode(
     tmp_path: Path,
 ) -> None:

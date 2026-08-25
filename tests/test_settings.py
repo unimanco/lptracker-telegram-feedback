@@ -398,6 +398,49 @@ def test_codex_audio_mode_does_not_require_transcription_provider(
     assert telegram.voice_transcription_api_key is None
 
 
+def test_codex_transcript_mode_requires_stt_provider_and_exact_thread(
+    tmp_path: Path,
+) -> None:
+    base = {
+        "transport": "telegram",
+        "transports": {
+            "telegram": {
+                "bot_token": "token",
+                "chat_id": 123,
+                "allowed_user_ids": [123],
+                "voice_input_mode": "codex_transcript",
+                "voice_transcription": True,
+                "voice_transcription_model": "openai/whisper-1",
+                "voice_transcription_base_url": "https://openrouter.ai/api/v1",
+                "voice_transcription_api_key": "or-secret",
+                "codex_audio_thread_id": "0198fb00-0000-7000-8000-000000000001",
+                "lptracker_feedback": {
+                    "enabled": True,
+                    "mirror_enabled": False,
+                },
+            }
+        },
+    }
+
+    settings = validate_settings_data(base, config_path=tmp_path / "untether.toml")
+    telegram = settings.transports.telegram
+    assert telegram.voice_input_mode == "codex_transcript"
+    assert telegram.voice_transcription is True
+    assert telegram.voice_transcription_api_key is not None
+
+    missing_key = {
+        **base,
+        "transports": {
+            "telegram": {
+                **base["transports"]["telegram"],
+                "voice_transcription_api_key": "   ",
+            }
+        },
+    }
+    with pytest.raises(ConfigError, match="voice_transcription_api_key"):
+        validate_settings_data(missing_key, config_path=tmp_path / "untether.toml")
+
+
 @pytest.mark.parametrize(
     ("override", "error_match"),
     [

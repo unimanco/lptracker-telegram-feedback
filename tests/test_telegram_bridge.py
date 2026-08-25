@@ -2376,6 +2376,114 @@ async def test_run_main_loop_codex_audio_dispatches_exactly_once_and_cleans_temp
 
 
 @pytest.mark.anyio
+async def test_run_main_loop_codex_transcript_dispatches_scoped_text_to_exact_task(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    runner = ScriptRunner([Return(answer="must-not-run")], engine=CODEX_ENGINE)
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=_empty_projects(),
+    )
+    transport = FakeTransport()
+    exec_cfg = ExecBridgeConfig(
+        transport=transport,
+        presenter=MarkdownPresenter(),
+        final_notify=True,
+    )
+
+    class _TextBridge:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def dispatch_text(self, *, thread_id: str, text: str):
+            self.calls.append((thread_id, text))
+            return CodexAudioReceipt(
+                thread_id=thread_id,
+                turn_id="turn-1",
+                status="completed",
+                final_text=(
+                    "LIZA_FEEDBACK_STATUS: changed_test_call_next\n"
+                    "Настройка сохранена."
+                ),
+            )
+
+    inbox = SQLiteFeedbackInbox(tmp_path / "feedback.sqlite3")
+    pipeline = LPTrackerFeedbackPipeline(inbox)
+    text_bridge = _TextBridge()
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=runtime,
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=exec_cfg,
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        voice_input_mode="codex_transcript",
+        voice_transcription=True,
+        allowed_user_ids=(123,),
+        codex_audio_thread_id="thread-exact",
+        codex_audio_bridge=cast(Any, text_bridge),
+        feedback_pipeline=pipeline,
+        feedback_subject="Лиза / тестовый звонок",
+    )
+
+    async def _fake_transcribe(**_kwargs: Any) -> str:
+        return "Сделай приветствие Лизы короче и мягче."
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", _fake_transcribe)
+    monkeypatch.setattr(telegram_loop, "list_command_ids", lambda **_: [])
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=7,
+            text="",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+            voice=TelegramVoice(
+                file_id="voice-1",
+                mime_type="audio/ogg",
+                file_size=100,
+                duration=2,
+                raw={"file_id": "voice-1"},
+            ),
+            update_id=100,
+        )
+
+    try:
+        await run_main_loop(cfg, poller)
+        record = inbox.get_by_telegram(
+            telegram_chat_id=123,
+            telegram_message_id=7,
+        )
+    finally:
+        inbox.close()
+
+    assert runner.calls == []
+    assert record is not None
+    assert record.agent_dispatched is True
+    assert len(text_bridge.calls) == 1
+    thread_id, prompt = text_bridge.calls[0]
+    assert thread_id == "thread-exact"
+    assert "Сделай приветствие Лизы короче" in prompt
+    assert "Do not change inbound-call funnels" in prompt
+    replies = [call["message"].text for call in transport.send_calls]
+    assert replies[:3] == [
+        "Голосовое сообщение принято.",
+        "Голосовое распознано. Настройка началась.",
+        (
+            "Настройка завершена. Сейчас вам раздастся тестовый звонок. "
+            "Пожалуйста, примите его."
+        ),
+    ]
+    assert all("Codex" not in reply for reply in replies)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("startup_backlog", "expected_drains"),
     [("discard", 1), ("process", 0)],

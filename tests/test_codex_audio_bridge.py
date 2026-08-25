@@ -12,10 +12,12 @@ import pytest
 import untether.codex_audio_bridge as bridge_module
 from untether.codex_audio_bridge import (
     CODEX_AUDIO_TEXT_WRAPPER,
+    LIZA_FEEDBACK_TRANSCRIPT_WRAPPER,
     CodexAudioBridge,
     CodexAudioBridgeError,
     CodexAudioOutcomeUnknownError,
     CodexAudioReceipt,
+    build_liza_feedback_prompt,
 )
 
 _THREAD_ID = "0198f2dd-4c72-7000-8000-000000000001"
@@ -254,6 +256,48 @@ async def test_dispatch_uses_exact_stable_audio_protocol(
         "turn/steer",
         "thread/shellCommand",
     }.intersection(message["method"] for message in messages)
+
+
+@pytest.mark.anyio
+async def test_dispatch_text_uses_exact_thread_without_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process, _spawn_calls = _install_process(
+        monkeypatch,
+        _response(1, {"userAgent": "codex_cli_rs/0.145.0"}),
+        _resume_response(),
+        _turn_response(),
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": _THREAD_ID,
+                "turnId": _TURN_ID,
+                "item": {
+                    "type": "agentMessage",
+                    "id": "msg-1",
+                    "phase": "final_answer",
+                    "text": "LIZA_FEEDBACK_STATUS: no_applicable_feedback\nНет правок.",
+                },
+            },
+        },
+        _turn_completed(status="completed"),
+    )
+
+    prompt = build_liza_feedback_prompt("Сделай приветствие короче.")
+    receipt = await CodexAudioBridge().dispatch_text(
+        thread_id=_THREAD_ID,
+        text=prompt,
+    )
+
+    assert receipt.status == "completed"
+    assert receipt.final_text.startswith("LIZA_FEEDBACK_STATUS:")
+    messages = _written_messages(process)
+    assert messages[3]["params"] == {
+        "threadId": _THREAD_ID,
+        "input": [{"type": "text", "text": prompt}],
+    }
+    assert "localAudio" not in json.dumps(messages[3])
+    assert prompt.startswith(LIZA_FEEDBACK_TRANSCRIPT_WRAPPER)
 
 
 @pytest.mark.anyio
@@ -590,10 +634,10 @@ async def test_one_bridge_serializes_concurrent_dispatches(
         self: CodexAudioBridge,
         *,
         thread_id: str,
-        audio_path: Path,
+        input_payload: list[dict[str, str]],
     ) -> CodexAudioReceipt:
         nonlocal active, max_active
-        _ = self, audio_path
+        _ = self, input_payload
         active += 1
         max_active = max(max_active, active)
         await asyncio.sleep(0.01)

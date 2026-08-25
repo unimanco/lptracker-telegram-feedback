@@ -233,13 +233,13 @@ class TelegramBackend(TransportBackend):
             logger.debug("triggers.config.read_skipped", error=str(exc))
 
         if (
-            settings.voice_input_mode == "codex_audio"
+            settings.voice_input_mode in {"codex_audio", "codex_transcript"}
             and trigger_config
             and trigger_config.get("enabled")
         ):
             raise ConfigError(
-                "voice_input_mode='codex_audio' is a dedicated voice-only "
-                "transport and forbids cron/webhook triggers"
+                f"voice_input_mode='{settings.voice_input_mode}' is a dedicated "
+                "voice-only transport and forbids cron/webhook triggers"
             )
 
         startup_msg = _build_startup_message(
@@ -249,10 +249,10 @@ class TelegramBackend(TransportBackend):
             session_mode=settings.session_mode,
             trigger_config=trigger_config,
         )
-        if settings.voice_input_mode == "codex_audio":
+        if settings.voice_input_mode in {"codex_audio", "codex_transcript"}:
             startup_msg = (
-                "🎙 Бот замечаний запущен. Принимаю только голосовые сообщения "
-                "владельца в личном чате."
+                "Помощник для настройки бота Лизы запущен. Принимаю голосовые "
+                "замечания в личном чате."
             )
         progress_cfg = _load_progress_settings()
         bot = TelegramClient(token, group_chat_rps=progress_cfg.group_chat_rps)
@@ -331,7 +331,7 @@ class TelegramBackend(TransportBackend):
                 )
 
         codex_audio_bridge = None
-        if settings.voice_input_mode == "codex_audio":
+        if settings.voice_input_mode in {"codex_audio", "codex_transcript"}:
             codex_audio_bridge = CodexAudioBridge(
                 codex_executable=settings.codex_audio_command,
                 timeout_seconds=settings.codex_audio_timeout_seconds,
