@@ -41,7 +41,10 @@ CODEX_AUDIO_TEXT_WRAPPER = (
 _DEFAULT_TIMEOUT_SECONDS = 10 * 60.0
 _DEFAULT_BUSY_POLL_SECONDS = 2.0
 _DEFAULT_MAX_AUDIO_BYTES = 25 * 1024 * 1024
-_MAX_JSON_LINE_BYTES = 8 * 1024 * 1024
+# Resuming a long-running desktop Codex task can return a large single-line
+# JSON payload with paginated history metadata. Keep the transport bounded, but
+# high enough for real operational tasks such as the LPTracker "Liza" thread.
+_MAX_JSON_LINE_BYTES = 128 * 1024 * 1024
 _PROCESS_SHUTDOWN_SECONDS = 2.0
 _SUPPORTED_AUDIO_SUFFIXES = frozenset(
     {
